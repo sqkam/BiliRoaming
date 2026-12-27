@@ -281,6 +281,17 @@ message Comment3Copy {
   optional int32 comment3ViewIndex = 3;
 }
 
+message DescLongPressCopy {
+  optional Class class = 1;
+  optional Method method = 2;
+  optional int32 viewIndex = 3;
+}
+
+message MethodTarget {
+  optional Class class = 1;
+  optional Method method = 2;
+}
+
 message Continuation {
   optional Class class = 1;
 }
@@ -417,4 +428,6 @@ message HookInfo {
   optional StoryPagerPlayer storyPagerPlayer = 105;
   int32 generation = 106;
   optional Method compose_guard = 107;
+  optional DescLongPressCopy descLongPressCopy = 108;
+  optional MethodTarget commentKntrDispatch = 109;
 }

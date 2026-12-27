@@ -91,6 +91,8 @@ class BiliBiliPackage constructor(private val mClassLoader: ClassLoader, mContex
     val commentCopyClass by Weak { mHookInfo.commentLongClick from mClassLoader }
     val commentCopyNewClass by Weak { mHookInfo.commentLongClickNew from mClassLoader }
     val comment3CopyClass by Weak { mHookInfo.comment3Copy.class_ from mClassLoader }
+    val descLongPressCopyClass by Weak { mHookInfo.descLongPressCopy.class_ from mClassLoader }
+    val commentKntrDispatchClass by Weak { mHookInfo.commentKntrDispatch.class_ from mClassLoader }
     val kotlinJsonClass by Weak { "kotlinx.serialization.json.Json" from mClassLoader }
     val gsonConverterClass by Weak { mHookInfo.gsonHelper.gsonConverter from mClassLoader }
     val playerCoreServiceV2Class by Weak { mHookInfo.playerCoreService.class_ from mClassLoader }
@@ -295,6 +297,12 @@ class BiliBiliPackage constructor(private val mClassLoader: ClassLoader, mContex
     fun comment3Copy() = mHookInfo.comment3Copy.method.orNull
 
     fun comment3ViewIndex() = mHookInfo.comment3Copy.comment3ViewIndex
+
+    fun descLongPressCopy() = mHookInfo.descLongPressCopy.method.orNull
+
+    fun descLongPressViewIndex() = mHookInfo.descLongPressCopy.viewIndex
+
+    fun commentKntrDispatch() = mHookInfo.commentKntrDispatch.method.orNull
 
     fun responseDataField() = runCatchingOrNull {
         rxGeneralResponseClass?.getDeclaredField("data")?.name
@@ -1691,9 +1699,10 @@ class BiliBiliPackage constructor(private val mClassLoader: ClassLoader, mContex
                 }
             }
             comment3Copy = comment3Copy {
-                classesList.filter {
+                val handlerClasses = classesList.filter {
                     it.startsWith("com.bilibili.app.comment3.ui.holder.handle.CommentContentRichTextHandler")
-                }.map { it.on(classloader) }.flatMap { c ->
+                }.map { it.on(classloader) }
+                handlerClasses.flatMap { c ->
                     c.declaredMethods.filter {
                         (it.isPrivate && it.parameterCount == 6 && it.parameterTypes[5] == View::class.java) ||
                                 (it.isPrivate && it.parameterCount == 3 && it.parameterTypes[2] == View::class.java)
@@ -1703,7 +1712,65 @@ class BiliBiliPackage constructor(private val mClassLoader: ClassLoader, mContex
                     class_ = class_ { name = it.declaringClass.name }
                     method = method { name = it.name }
                     comment3ViewIndex = it.parameterCount - 1
+                    return@comment3Copy
                 }
+                // 新版本（如 6.11.0）不再通过私有方法处理评论长按，而是把长按回调放在持有 7 参数 invoke 方法的回调字段中。
+                // 调用形式为 field.invoke(view.getContext(), view, ...)，因此长按 View 在参数下标 1。
+                handlerClasses.firstNotNullOfOrNull { c ->
+                    c.declaredFields.firstNotNullOfOrNull { f ->
+                        if (Modifier.isFinal(f.modifiers)) null
+                        else f.type.declaredMethods.firstOrNull { m ->
+                            m.name == "invoke" && m.parameterCount == 7
+                        }?.let { f.type to it.name }
+                    }
+                }?.let { (fieldType, methodName) ->
+                    class_ = class_ { name = fieldType.name }
+                    method = method { name = methodName }
+                    comment3ViewIndex = 1
+                }
+            }
+            descLongPressCopy = descLongPressCopy {
+                // 新版本视频简介（如 6.11.0）在组件内为简介文本设置 OnLongClickListener（长按直接复制到剪贴板），
+                // 找到设置该监听的方法并做后置 Hook，执行后替换为自由复制弹窗监听。
+                val compClass = classesList.firstOrNull {
+                    it.startsWith("com.bilibili.ship.theseus.ugc.intro.ugcheadline.UgcIntroductionComponent") &&
+                            !it.contains('$')
+                }?.on(classloader) ?: return@descLongPressCopy
+                val setLongClickMethod = View::class.java.getDeclaredMethod(
+                    "setOnLongClickListener",
+                    View.OnLongClickListener::class.java
+                )
+                val found = dexHelper.findMethodInvoked(
+                    dexHelper.encodeMethodIndex(setLongClickMethod),
+                    -1,
+                    -1,
+                    null,
+                    -1,
+                    null,
+                    null,
+                    null,
+                    false
+                ).asSequence().mapNotNull {
+                    dexHelper.decodeMethodIndex(it) as? Method
+                }.firstOrNull { it.declaringClass == compClass } ?: return@descLongPressCopy
+                val viewParamIndex = found.parameterTypes.indexOfFirst {
+                    TextView::class.java.isAssignableFrom(it)
+                }
+                if (viewParamIndex < 0) return@descLongPressCopy
+                class_ = class_ { name = found.declaringClass.name }
+                method = method { name = found.name }
+                this.viewIndex = viewParamIndex
+            }
+            commentKntrDispatch = methodTarget {
+                // 新版 kntr 评论页面 Store（PageStore）的动作分发方法：dispatch(action: vdl)
+                // ShowMoreMenu 动作即由该方法派发进状态机，拦截它即可阻止长按菜单打开。
+                val storeCls = "kntr.common.comment.page.store.PageStore".from(classloader) ?: return@methodTarget
+                val dispatchMethod = storeCls.declaredMethods.firstOrNull {
+                    it.parameterCount == 1 && it.returnType.name == "void" &&
+                            it.parameterTypes[0].isInterface && it.parameterTypes[0].declaredMethods.isEmpty()
+                } ?: return@methodTarget
+                class_ = class_ { name = storeCls.name }
+                method = method { name = dispatchMethod.name }
             }
             dexHelper.findMethodUsingString(
                 "BangumiAllButton",
